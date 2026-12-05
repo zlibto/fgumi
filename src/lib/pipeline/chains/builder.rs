@@ -5443,6 +5443,12 @@ impl<'a> ChainBuilder<'a> {
         let tail = self.pipeline.append_step(mi_assign_step, tail);
 
         if position == StagePosition::Terminal {
+            if group.output.is_some() {
+                bail!(
+                    "--group::output requires a consensus stage after group; when group is \
+                     the last stage, its BAM is the --output"
+                );
+            }
             // Terminal: append SerializeGroups so the chain tail is DecompressedBlock,
             // ready for BgzfCompress → WriteBgzfFile.
             let serialize_step = build_group_serialize_step(
@@ -5459,6 +5465,78 @@ impl<'a> ChainBuilder<'a> {
             // Intermediate: leave tail as BatchedProcessedPositionGroups so the
             // next stage (add_simplex / add_duplex / add_codec) can wire
             // TemplatesToMiGroups instead of GroupByMi.
+            let tail = if let Some(path) = group.output.as_deref() {
+                // `--group::output`: branch 0 passes each batch on to consensus,
+                // branch 1 serializes it as the Terminal SerializeGroups step does.
+                use crate::pipeline::steps::group::position::BatchedProcessedPositionGroups;
+                use crate::pipeline::steps::process::{Process2Output, process2_with_worker_state};
+                use crate::pipeline::steps::serialize_processed::{
+                    SerializeState, emit_templates_raw_with_mi,
+                };
+                use crate::pipeline::steps::types::DecompressedBlock;
+                let limit = self.tuning.per_step_byte_limit;
+                let tee = process2_with_worker_state(
+                    "TeeGroupedOutput",
+                    limit,
+                    limit,
+                    || SerializeState { scratch: Vec::with_capacity(512), mi_buf: String::new() },
+                    move |state: &mut SerializeState,
+                          item: BatchedProcessedPositionGroups|
+                          -> std::io::Result<
+                        Process2Output<BatchedProcessedPositionGroups, DecompressedBlock>,
+                    > {
+                        let mut bytes = Vec::new();
+                        for processed in &item.groups {
+                            emit_templates_raw_with_mi(
+                                &processed.templates,
+                                0,
+                                processed.windows.as_ref(),
+                                assign_tag_bytes,
+                                &mut state.scratch,
+                                &mut state.mi_buf,
+                                |b| {
+                                    bytes.extend_from_slice(b);
+                                    Ok(())
+                                },
+                            )?;
+                        }
+                        let block = DecompressedBlock { batch_serial: item.batch_serial, bytes };
+                        Ok(Process2Output::both(item, block))
+                    },
+                );
+                let tee_tail = self.pipeline.append_step(tee, tail);
+                let branch = (tee_tail.0, BranchIdx(1));
+                if let Some(handle) = self.pending_header_handle.take() {
+                    // A chain that aligns resolves its header at runtime; write it
+                    // as add_sink does so the aligner's @PG is kept. Only a
+                    // consensus stage follows, and it replaces the header.
+                    use crate::pipeline::steps::bgzf::compress::BgzfCompress;
+                    use crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile;
+                    ensure!(
+                        !fgumi_bam_io::is_cram_path(path),
+                        "--group::output cannot be CRAM on a chain that aligns"
+                    );
+                    let level = self.tuning.compression_level;
+                    let compress_tail =
+                        self.pipeline.append_step(BgzfCompress::new(level, limit, false), branch);
+                    crate::termination::check()?;
+                    let write = WriteBgzfFile::new_with_handle(
+                        path,
+                        handle,
+                        level,
+                        self.pending_header_transform.take(),
+                    )
+                    .map_err(|e| anyhow!("WriteBgzfFile::new_with_handle: {e}"))?;
+                    self.created_outputs.record(path);
+                    self.pipeline.append_step(write, compress_tail);
+                } else {
+                    let header = self.header.clone();
+                    self.wire_rejects_writer(branch, path, header, "group");
+                }
+                tee_tail
+            } else {
+                tail
+            };
             self.current_tail = Some(tail);
             self.chain_tail_kind = ChainTailKind::BatchedProcessedPositionGroups;
         }

@@ -43,8 +43,8 @@ use crate::template::Template;
 /// callers that bind the returned step to a `let` can't see a private
 /// type in the public signature.
 pub struct SerializeState {
-    scratch: Vec<u8>,
-    mi_buf: String,
+    pub(crate) scratch: Vec<u8>,
+    pub(crate) mi_buf: String,
 }
 
 impl crate::pipeline::core::item::HeapSize for SerializeState {}
